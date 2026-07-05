@@ -87,6 +87,7 @@ pub fn register_triggers(bridge: &IIIClient) -> Result<(), Error> {
             "GET",
         ),
         // Flow visualization endpoints
+        ("engine::console::flows", "_console/flows", "GET"),
         (
             "engine::console::flow_config_get",
             "_console/flows/config/:flow_id",

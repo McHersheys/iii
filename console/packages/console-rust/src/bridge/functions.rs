@@ -1,7 +1,7 @@
 use iii_sdk::protocol::TriggerRequest;
 use iii_sdk::{IIIClient, RegisterFunction};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bridge::error::{error_response, success_response};
@@ -112,6 +112,119 @@ async fn handle_functions_list(bridge: &IIIClient, input: Value) -> Value {
         Ok(functions_data) => success_response(functions_data),
         Err(err) => error_response(err),
     }
+}
+
+fn function_display_id(func: &Value) -> String {
+    func.get("function_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| func.get("id").and_then(|v| v.as_str()))
+        .or_else(|| func.get("name").and_then(|v| v.as_str()))
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn metadata_string(func: &Value, key: &str) -> Option<String> {
+    func.get("metadata")
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn metadata_flow_ids(func: &Value) -> Vec<String> {
+    let Some(flows) = func
+        .get("metadata")
+        .and_then(|m| m.get("flows"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    flows
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+async fn handle_flows_list(bridge: &IIIClient, input: Value) -> Value {
+    let include_internal = parse_bool_param(&input, "include_internal");
+    let functions_result = bridge
+        .trigger(TriggerRequest {
+            function_id: "engine::functions::list".to_string(),
+            payload: json!({ "include_internal": include_internal }),
+            action: None,
+            timeout_ms: Some(5000),
+        })
+        .await;
+
+    let functions_data = match functions_result {
+        Ok(data) => data,
+        Err(err) => return error_response(err),
+    };
+
+    let triggers_data = bridge
+        .trigger(TriggerRequest {
+            function_id: "engine::registered-triggers::list".to_string(),
+            payload: json!({ "include_internal": include_internal }),
+            action: None,
+            timeout_ms: Some(5000),
+        })
+        .await
+        .ok();
+
+    let functions = functions_data
+        .get("functions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let trigger_count = triggers_data
+        .as_ref()
+        .and_then(|data| data.get("registered_triggers"))
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+
+    let mut by_flow: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for func in &functions {
+        let flows = metadata_flow_ids(func);
+        if flows.is_empty() {
+            continue;
+        }
+        let function_id = function_display_id(func);
+        let step = json!({
+            "function_id": function_id,
+            "name": metadata_string(func, "name").unwrap_or_else(|| function_display_id(func)),
+            "description": metadata_string(func, "description"),
+            "filePath": metadata_string(func, "filePath").or_else(|| metadata_string(func, "file_path")),
+            "kind": metadata_string(func, "kind"),
+            "bundle": metadata_string(func, "bundle"),
+        });
+        for flow_id in flows {
+            by_flow.entry(flow_id).or_default().push(step.clone());
+        }
+    }
+
+    let flows: Vec<Value> = by_flow
+        .into_iter()
+        .map(|(id, functions)| {
+            json!({
+                "id": id,
+                "name": id,
+                "source": "function_metadata",
+                "step_count": functions.len(),
+                "functions": functions,
+            })
+        })
+        .collect();
+
+    success_response(json!({
+        "flows": flows,
+        "function_count": functions.len(),
+        "trigger_count": trigger_count,
+        "source": "function_metadata",
+    }))
 }
 
 async fn handle_function_detail(bridge: &IIIClient, input: Value) -> Value {
@@ -1500,6 +1613,15 @@ pub fn register_functions(bridge: &IIIClient) {
         RegisterFunction::new_async(move |_input: Value| {
             let bridge = b.clone();
             async move { Ok(handle_streams_list(&bridge).await) }
+        }),
+    );
+
+    let b = bridge.clone();
+    bridge.register_function(
+        "engine::console::flows",
+        RegisterFunction::new_async(move |input: Value| {
+            let bridge = b.clone();
+            async move { Ok(handle_flows_list(&bridge, input).await) }
         }),
     );
 
