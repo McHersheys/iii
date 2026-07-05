@@ -1103,12 +1103,27 @@ class III:
                     loop = asyncio.get_running_loop()
                     future: asyncio.Future[Any] = loop.create_future()
 
+                    # Synchronous handlers run in a Python thread so they do not
+                    # block the SDK event loop. Capture the current OTel context
+                    # (the `execute <function_id>` span opened by
+                    # `_invoke_with_otel_context`) and attach it in that worker
+                    # thread. Without this, sync handlers that call
+                    # `client.trigger(...)` or instrumented HTTP clients publish
+                    # downstream work as new trace roots instead of children of
+                    # the inbound invocation.
+                    from opentelemetry import context as otel_context
+
+                    parent_context = otel_context.get_current()
+
                     def _run() -> None:
+                        token = otel_context.attach(parent_context)
                         try:
                             result = _call_handler(input_data, metadata)
                             loop.call_soon_threadsafe(future.set_result, result)
                         except BaseException as exc:
                             loop.call_soon_threadsafe(future.set_exception, exc)
+                        finally:
+                            otel_context.detach(token)
 
                     t = threading.Thread(target=_run, daemon=True)
                     t.start()

@@ -1,5 +1,6 @@
 """Tests for W3C traceparent propagation through _handle_invoke."""
 
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -104,5 +105,52 @@ def test_handle_invoke_without_traceparent_runs_normally():
         )
 
     assert called
+
+    client.shutdown()
+
+
+def test_sync_handler_propagates_otel_context_to_nested_trigger_void():
+    """Sync handlers should keep the inbound span current for downstream trigger calls."""
+    from iii.iii import TriggerAction
+
+    sent_messages: list[Any] = []
+
+    async def capture_send(message):
+        sent_messages.append(message)
+
+    client = III(address="ws://localhost:9999", options=InitOptions(worker_name="test"))
+
+    def handler(data):
+        client.trigger(
+            {
+                "function_id": "downstream::fn",
+                "payload": {"ok": True},
+                "action": TriggerAction.Void(),
+            }
+        )
+        return {"ok": True}
+
+    client.register_function("test::sync_fn", handler)
+
+    fake_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+    with patch.object(client, "_send", side_effect=capture_send):
+        client._run_on_loop(
+            client._handle_invoke(
+                invocation_id="test-invocation-id",
+                path="test::sync_fn",
+                data={},
+                traceparent=fake_traceparent,
+            )
+        )
+
+    nested = [
+        msg
+        for msg in sent_messages
+        if getattr(msg, "function_id", None) == "downstream::fn"
+    ]
+    assert nested, "sync handler did not emit downstream trigger"
+    assert nested[0].traceparent is not None
+    assert nested[0].traceparent.split("-")[1] == "4bf92f3577b34da6a3ce929d0e0e4736"
 
     client.shutdown()
