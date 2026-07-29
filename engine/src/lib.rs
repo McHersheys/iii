@@ -26,6 +26,7 @@ pub mod workers {
     pub mod configuration;
     pub mod cron;
     pub mod engine_fn;
+    pub(crate) mod essential_workers;
     pub mod external;
     pub mod http_functions;
     pub mod observability;

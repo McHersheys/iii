@@ -18,48 +18,18 @@ use serde_json::Value;
 
 use notify::Watcher;
 
-use super::{registry::WorkerRegistration, traits::Worker};
+use super::{
+    essential_workers::{ESSENTIAL_WORKERS_ENV, configured_essential_worker_names},
+    registry::WorkerRegistration,
+    traits::Worker,
+};
 use crate::engine::Engine;
 
 /// Comma-separated exact worker instance IDs whose unexpected loss is fatal
 /// to the Engine process. This is intentionally an OCI/runtime setting rather
 /// than an `engine/config.yaml` field while the policy is being proven: an Ark
 /// Core image can pin it without broadening the public Engine config schema.
-const ESSENTIAL_WORKERS_ENV: &str = "III_ESSENTIAL_WORKERS";
 const ESSENTIAL_WORKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-
-fn parse_essential_worker_names(raw: Option<&str>) -> anyhow::Result<HashSet<String>> {
-    let Some(raw) = raw else {
-        return Ok(HashSet::new());
-    };
-
-    if raw.trim().is_empty() {
-        return Ok(HashSet::new());
-    }
-
-    let mut names = HashSet::new();
-    for component in raw.split(',') {
-        let name = component.trim();
-        if name.is_empty() {
-            return Err(anyhow::anyhow!(
-                "{} contains an empty worker name",
-                ESSENTIAL_WORKERS_ENV
-            ));
-        }
-        if !names.insert(name.to_string()) {
-            return Err(anyhow::anyhow!(
-                "{} contains duplicate worker name '{}'",
-                ESSENTIAL_WORKERS_ENV,
-                name
-            ));
-        }
-    }
-    Ok(names)
-}
-
-fn configured_essential_worker_names() -> anyhow::Result<HashSet<String>> {
-    parse_essential_worker_names(env::var(ESSENTIAL_WORKERS_ENV).ok().as_deref())
-}
 
 // =============================================================================
 // EngineConfig (YAML structure)
@@ -785,12 +755,12 @@ impl EngineBuilder {
 
         let essential_worker_names = match configured_essential_worker_names() {
             Ok(names) => names,
-            Err(error) => {
+            Err(message) => {
                 let destroy_result = destroy_running_workers(engine.clone(), &running).await;
                 if let Err(cleanup_error) = destroy_result {
                     tracing::error!(%cleanup_error, "Worker cleanup failed after essential-worker policy parse error");
                 }
-                return Err(error);
+                return Err(anyhow::anyhow!(message));
             }
         };
         let running_worker_names: HashSet<&str> =
@@ -1113,32 +1083,6 @@ mod tests {
         fn drop(&mut self) {
             restore_env_var(self.name, self.value.clone());
         }
-    }
-
-    #[test]
-    fn essential_worker_names_default_to_empty() {
-        assert!(parse_essential_worker_names(None).unwrap().is_empty());
-        assert!(parse_essential_worker_names(Some("  ")).unwrap().is_empty());
-    }
-
-    #[test]
-    fn essential_worker_names_are_exact_and_trimmed() {
-        let names = parse_essential_worker_names(Some(
-            "workers::persistence, workers::gateway,workers::supervisor",
-        ))
-        .unwrap();
-        assert_eq!(names.len(), 3);
-        assert!(names.contains("workers::persistence"));
-        assert!(names.contains("workers::gateway"));
-        assert!(names.contains("workers::supervisor"));
-    }
-
-    #[test]
-    fn essential_worker_names_reject_empty_or_duplicate_entries() {
-        assert!(
-            parse_essential_worker_names(Some("workers::persistence,,workers::gateway")).is_err()
-        );
-        assert!(parse_essential_worker_names(Some("workers::gateway,workers::gateway")).is_err());
     }
 
     #[test]
