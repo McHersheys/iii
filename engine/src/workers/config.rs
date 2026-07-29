@@ -26,8 +26,7 @@ use crate::engine::Engine;
 /// than an `engine/config.yaml` field while the policy is being proven: an Ark
 /// Core image can pin it without broadening the public Engine config schema.
 const ESSENTIAL_WORKERS_ENV: &str = "III_ESSENTIAL_WORKERS";
-const ESSENTIAL_WORKER_POLL_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(100);
+const ESSENTIAL_WORKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn parse_essential_worker_names(raw: Option<&str>) -> anyhow::Result<HashSet<String>> {
     let Some(raw) = raw else {
@@ -1136,7 +1135,9 @@ mod tests {
 
     #[test]
     fn essential_worker_names_reject_empty_or_duplicate_entries() {
-        assert!(parse_essential_worker_names(Some("workers::persistence,,workers::gateway")).is_err());
+        assert!(
+            parse_essential_worker_names(Some("workers::persistence,,workers::gateway")).is_err()
+        );
         assert!(parse_essential_worker_names(Some("workers::gateway,workers::gateway")).is_err());
     }
 
