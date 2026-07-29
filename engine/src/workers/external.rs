@@ -473,6 +473,36 @@ impl Worker for ExternalWorker {
 
         Ok(())
     }
+
+    async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        let Some(process) = child.as_mut() else {
+            return false;
+        };
+
+        match process.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                tracing::error!(
+                    worker = %self.name,
+                    %status,
+                    "External worker process exited"
+                );
+                false
+            }
+            Err(error) => {
+                // Liveness uncertainty for a process-backed worker is failure,
+                // not evidence that the process is still healthy. This also
+                // lets the Engine's essential-worker monitor fail closed.
+                tracing::error!(
+                    worker = %self.name,
+                    %error,
+                    "Failed to inspect external worker process"
+                );
+                false
+            }
+        }
+    }
 }
 
 async fn kill_child(child: &Arc<Mutex<Option<Child>>>) {

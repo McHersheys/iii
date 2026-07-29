@@ -21,6 +21,47 @@ use notify::Watcher;
 use super::{registry::WorkerRegistration, traits::Worker};
 use crate::engine::Engine;
 
+/// Comma-separated exact worker instance IDs whose unexpected loss is fatal
+/// to the Engine process. This is intentionally an OCI/runtime setting rather
+/// than an `engine/config.yaml` field while the policy is being proven: an Ark
+/// Core image can pin it without broadening the public Engine config schema.
+const ESSENTIAL_WORKERS_ENV: &str = "III_ESSENTIAL_WORKERS";
+const ESSENTIAL_WORKER_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(100);
+
+fn parse_essential_worker_names(raw: Option<&str>) -> anyhow::Result<HashSet<String>> {
+    let Some(raw) = raw else {
+        return Ok(HashSet::new());
+    };
+
+    if raw.trim().is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut names = HashSet::new();
+    for component in raw.split(',') {
+        let name = component.trim();
+        if name.is_empty() {
+            return Err(anyhow::anyhow!(
+                "{} contains an empty worker name",
+                ESSENTIAL_WORKERS_ENV
+            ));
+        }
+        if !names.insert(name.to_string()) {
+            return Err(anyhow::anyhow!(
+                "{} contains duplicate worker name '{}'",
+                ESSENTIAL_WORKERS_ENV,
+                name
+            ));
+        }
+    }
+    Ok(names)
+}
+
+fn configured_essential_worker_names() -> anyhow::Result<HashSet<String>> {
+    parse_essential_worker_names(env::var(ESSENTIAL_WORKERS_ENV).ok().as_deref())
+}
+
 // =============================================================================
 // EngineConfig (YAML structure)
 // =============================================================================
@@ -743,6 +784,35 @@ impl EngineBuilder {
 
         let (global_shutdown_tx, mut global_shutdown_rx) = tokio::sync::watch::channel(false);
 
+        let essential_worker_names = match configured_essential_worker_names() {
+            Ok(names) => names,
+            Err(error) => {
+                let destroy_result = destroy_running_workers(engine.clone(), &running).await;
+                if let Err(cleanup_error) = destroy_result {
+                    tracing::error!(%cleanup_error, "Worker cleanup failed after essential-worker policy parse error");
+                }
+                return Err(error);
+            }
+        };
+        let running_worker_names: HashSet<&str> =
+            running.iter().map(|rw| rw.entry.name.as_str()).collect();
+        let missing_essential_workers: Vec<_> = essential_worker_names
+            .iter()
+            .filter(|name| !running_worker_names.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if !missing_essential_workers.is_empty() {
+            let destroy_result = destroy_running_workers(engine.clone(), &running).await;
+            if let Err(error) = destroy_result {
+                tracing::error!(%error, "Worker cleanup failed after essential-worker validation error");
+            }
+            return Err(anyhow::anyhow!(
+                "{} names workers absent from the accepted Engine config: {}",
+                ESSENTIAL_WORKERS_ENV,
+                missing_essential_workers.join(", ")
+            ));
+        }
+
         // Start background tasks for each worker. The per-worker `shutdown_rx`
         // lets the engine stop ONE worker (used by reload). The `shutdown_tx`
         // passed in is the GLOBAL tx, so when a worker like `WorkerManager`
@@ -763,6 +833,43 @@ impl EngineBuilder {
                 remove_runtime_worker_after_start_failure(engine.as_ref(), rw);
             }
         }
+
+        // Essential workers are monitored only after every worker has had its
+        // background-start opportunity. Out-of-process implementations expose
+        // real liveness through Worker::is_alive(); built-ins retain the safe
+        // default of being alive for the Engine's lifetime. Any observed loss
+        // terminates serve() with an error so an Engine running as container
+        // PID 1 ends the complete appliance task instead of repairing a member.
+        let (essential_failure_tx, mut essential_failure_rx) =
+            tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut essential_monitor_handles = Vec::new();
+        for rw in running
+            .iter()
+            .filter(|rw| essential_worker_names.contains(&rw.entry.name))
+        {
+            let worker = rw.worker.clone();
+            let worker_name = rw.entry.name.clone();
+            let failure_tx = essential_failure_tx.clone();
+            let mut shutdown_rx = global_shutdown_rx.clone();
+            essential_monitor_handles.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(ESSENTIAL_WORKER_POLL_INTERVAL) => {
+                            if !worker.is_alive().await {
+                                let _ = failure_tx.send(worker_name);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        drop(essential_failure_tx);
 
         // Any worker entry whose value is already persisted in the
         // configuration store has a redundant `config:` block in config.yaml.
@@ -899,13 +1006,25 @@ impl EngineBuilder {
         // watcher's sender is the only one left (and it's dropped on exit).
         drop(config_change_tx);
 
-        // Track fatal reload errors so we can exit with non-zero after teardown.
-        let mut reload_error: Option<anyhow::Error> = None;
+        // Track terminal worker/reload errors so we can exit non-zero after
+        // deterministic teardown.
+        let mut terminal_error: Option<anyhow::Error> = None;
 
         loop {
             tokio::select! {
                 _ = global_shutdown_rx.changed() => {
                     if *global_shutdown_rx.borrow() { break; }
+                }
+                Some(worker_name) = essential_failure_rx.recv() => {
+                    tracing::error!(
+                        worker = %worker_name,
+                        "Essential worker exited; terminating Engine"
+                    );
+                    terminal_error = Some(anyhow::anyhow!(
+                        "essential worker '{}' exited",
+                        worker_name
+                    ));
+                    break;
                 }
                 Some(()) = config_change_rx.recv() => {
                     // Debounce: drain any queued events and wait 500ms for
@@ -920,7 +1039,7 @@ impl EngineBuilder {
                         &mut running,
                         global_shutdown_tx.clone(),
                     ).await {
-                        reload_error = Some(e);
+                        terminal_error = Some(e);
                         break;
                     }
                 }
@@ -931,6 +1050,10 @@ impl EngineBuilder {
         // tasks (needed when the loop broke due to a reload error rather than
         // a signal-triggered shutdown).
         let _ = global_shutdown_tx.send(true);
+
+        for handle in essential_monitor_handles {
+            let _ = handle.await;
+        }
 
         // Teardown -- inline version of the old `destroy()`. Operates on the
         // local `running` Vec directly so we don't have to reconstruct `self`.
@@ -943,9 +1066,9 @@ impl EngineBuilder {
 
         destroy_result?;
 
-        // If the shutdown was caused by a reload failure, propagate the error
-        // so the process exits with a non-zero status code.
-        if let Some(e) = reload_error {
+        // If shutdown was caused by an essential-worker or reload failure,
+        // propagate it so the process exits with a non-zero status code.
+        if let Some(e) = terminal_error {
             return Err(e);
         }
 
@@ -991,6 +1114,30 @@ mod tests {
         fn drop(&mut self) {
             restore_env_var(self.name, self.value.clone());
         }
+    }
+
+    #[test]
+    fn essential_worker_names_default_to_empty() {
+        assert!(parse_essential_worker_names(None).unwrap().is_empty());
+        assert!(parse_essential_worker_names(Some("  ")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn essential_worker_names_are_exact_and_trimmed() {
+        let names = parse_essential_worker_names(Some(
+            "workers::persistence, workers::gateway,workers::supervisor",
+        ))
+        .unwrap();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains("workers::persistence"));
+        assert!(names.contains("workers::gateway"));
+        assert!(names.contains("workers::supervisor"));
+    }
+
+    #[test]
+    fn essential_worker_names_reject_empty_or_duplicate_entries() {
+        assert!(parse_essential_worker_names(Some("workers::persistence,,workers::gateway")).is_err());
+        assert!(parse_essential_worker_names(Some("workers::gateway,workers::gateway")).is_err());
     }
 
     #[test]
