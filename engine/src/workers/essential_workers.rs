@@ -24,7 +24,9 @@ pub(crate) fn parse_essential_worker_names(raw: Option<&str>) -> Result<HashSet<
     for component in raw.split(',') {
         let name = component.trim();
         if name.is_empty() {
-            return Err(format!("{ESSENTIAL_WORKERS_ENV} contains an empty worker name"));
+            return Err(format!(
+                "{ESSENTIAL_WORKERS_ENV} contains an empty worker name"
+            ));
         }
         if !names.insert(name.to_string()) {
             return Err(format!(
